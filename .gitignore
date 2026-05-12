@@ -9,4 +9,8 @@ wheels/
 # Virtual environments
 .venv
 logs
-.env.example
+.env
+
+# Локальный Sentry-совместимый стек (GlitchTip)
+docker/sentry-local/.env
+
