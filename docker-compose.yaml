@@ -30,6 +30,13 @@ x-airflow-common: &airflow-common
       sqlalchemy
       psycopg2-binary
       apache-airflow-providers-postgres
+      sentry-sdk>=2.0.0
+    # Платный Sentry (sentry.io): Project → Settings → Client Keys (DSN).
+    # В корне репозитория создайте файл .env и задайте хотя бы одно из значений (не коммитьте DSN).
+    SENTRY_DSN: ${SENTRY_DSN:-}
+    WB_SENTRY_DSN: ${WB_SENTRY_DSN:-}
+    SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-}
+    SENTRY_RELEASE: ${SENTRY_RELEASE:-}
 
   volumes:
     - ./dags:/opt/airflow/dags

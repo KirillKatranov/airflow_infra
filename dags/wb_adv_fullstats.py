@@ -14,6 +14,9 @@ DAG: wb_adv_fullstats
                   part-000001.json.gz
                   _metadata.json
                   _SUCCESS
+
+Для отправки ошибок в Sentry (sentry.io): задайте SENTRY_DSN или WB_SENTRY_DSN
+  (Project → Settings → Client Keys). Опционально: SENTRY_ENVIRONMENT, SENTRY_RELEASE.
 """
 
 from __future__ import annotations
@@ -23,11 +26,14 @@ import json
 import logging
 import os
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from io import BytesIO
+from typing import Any
 
 import boto3
 import requests
+import sentry_sdk
 from airflow.sdk import DAG, task
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 from botocore.client import Config
@@ -35,6 +41,111 @@ from botocore.exceptions import ClientError
 from sqlalchemy import text
 
 logger = logging.getLogger(__name__)
+
+_SENTRY_INITIALIZED = False
+
+DAG_ID = "wb_adv_fullstats"
+
+
+def _sentry_before_send(event: dict[str, Any], hint: dict[str, Any]) -> dict[str, Any] | None:
+    """Убираем чувствительные поля из события перед отправкой."""
+    request = event.get("request") or {}
+    if isinstance(request, dict):
+        headers = request.get("headers") or {}
+        if isinstance(headers, dict):
+            for name in list(headers.keys()):
+                if str(name).lower() == "authorization":
+                    headers[name] = "[Filtered]"
+    crumbs = (event.get("breadcrumbs") or {}).get("values") or []
+    for crumb in crumbs:
+        data = crumb.get("data") or {}
+        if isinstance(data, dict) and "headers" in data:
+            hdrs = data["headers"]
+            if isinstance(hdrs, dict):
+                for hk in list(hdrs.keys()):
+                    if str(hk).lower() == "authorization":
+                        hdrs[hk] = "[Filtered]"
+    return event
+
+
+def _init_sentry() -> None:
+    global _SENTRY_INITIALIZED
+    if _SENTRY_INITIALIZED:
+        return
+    dsn = os.getenv("WB_SENTRY_DSN") or os.getenv("SENTRY_DSN")
+    if not dsn:
+        return
+    integrations: list[Any] = []
+    try:
+        from sentry_sdk.integrations.airflow import AirflowIntegration
+
+        integrations.append(AirflowIntegration())
+    except Exception:
+        logger.debug("Sentry AirflowIntegration not loaded", exc_info=True)
+    try:
+        from sentry_sdk.integrations.requests import RequestsIntegration
+
+        integrations.append(RequestsIntegration())
+    except Exception:
+        logger.debug("Sentry RequestsIntegration not loaded", exc_info=True)
+
+    sentry_sdk.init(
+        dsn=dsn,
+        integrations=integrations,
+        environment=os.getenv("SENTRY_ENVIRONMENT") or os.getenv("AIRFLOW_ENV", "development"),
+        release=os.getenv("SENTRY_RELEASE"),
+        send_default_pii=False,
+        before_send=_sentry_before_send,
+    )
+    _SENTRY_INITIALIZED = True
+    logger.info("Sentry initialized for %s", DAG_ID)
+
+
+
+@contextmanager
+def _sentry_task_scope(task_id: str, **tags: str):
+    """Изоляция тегов/контекста между параллельными mapped-тасками."""
+    _init_sentry()
+    if not (os.getenv("WB_SENTRY_DSN") or os.getenv("SENTRY_DSN")):
+        yield
+        return
+    with sentry_sdk.isolation_scope() as scope:
+        scope.set_tag("airflow_dag", DAG_ID)
+        scope.set_tag("airflow_task", task_id)
+        for k, v in tags.items():
+            if v is not None:
+                scope.set_tag(k, str(v))
+        yield
+
+
+def _raise_for_status_with_sentry(
+    resp: requests.Response,
+    *,
+    endpoint: str,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """raise_for_status + контекст ответа WB в Sentry (без тела запроса с ключом)."""
+    try:
+        resp.raise_for_status()
+    except requests.HTTPError:
+        body_preview = ""
+        try:
+            body_preview = (resp.text or "")[:4096]
+        except Exception:
+            pass
+        ctx: dict[str, Any] = {
+            "endpoint": endpoint,
+            "request_url": resp.url,
+            "status_code": resp.status_code,
+            "reason": getattr(resp, "reason", None),
+            "content_type": resp.headers.get("Content-Type"),
+            "body_preview": body_preview,
+        }
+        if extra:
+            ctx.update(extra)
+        sentry_sdk.set_context("wildberries_http", ctx)
+        raise
+
 
 # ─── Static config ─────────────────────────────────────────────────────────────
 
@@ -44,7 +155,7 @@ API_VERSION = "v3"
 SCHEMA_VERSION = "2026-04-24"
 
 WB_BASE_URL = "https://advert-api.wildberries.ru"
-WB_CAMPAIGNS_URL = f"{WB_BASE_URL}/adv/v1/promotion/count"
+WB_UPD_URL = f"{WB_BASE_URL}/adv/v1/upd"
 WB_FULLSTATS_URL = f"{WB_BASE_URL}/adv/v3/fullstats"
 
 # API limit: 50 campaign IDs per request
@@ -131,22 +242,33 @@ def _wb_headers(api_key: str) -> dict:
     return {"Authorization": api_key, "Content-Type": "application/json"}
 
 
-def _get_active_campaign_ids(api_key: str) -> list[int]:
+def _get_active_campaign_ids(api_key: str, date_from: str, date_to: str) -> list[int]:
     """
-    Возвращает ID всех активных кампаний (статусы 7, 9, 11) для аккаунта.
+    Возвращает уникальные ID кампаний за период [date_from, date_to].
 
-    Использует POST /adv/v1/promotion/adverts — endpoint возвращает список
-    кампаний по фильтру статусов.
+    Использует GET /adv/v1/upd (история фактических затрат); в каждой записи
+    есть advertId, campName, advertStatus и др. Интервал API: от 1 до 31 дня.
     """
-    url = f"{WB_BASE_URL}/adv/v1/promotion/adverts"
-    # Статусы: 7 — кампания завершена, 9 — активна, 11 — на паузе
-    payload = [{"status": s} for s in (7, 9, 11)]
-    resp = requests.post(url, headers=_wb_headers(api_key), json=payload, timeout=30)
+    resp = requests.get(
+        WB_UPD_URL,
+        headers=_wb_headers(api_key),
+        params={"from": date_from, "to": date_to},
+        timeout=30,
+    )
     if resp.status_code == 204:
         return []
-    resp.raise_for_status()
-    campaigns = resp.json() or []
-    return [c["advertId"] for c in campaigns if "advertId" in c]
+    _raise_for_status_with_sentry(resp, endpoint="GET /adv/v1/upd")
+    rows = resp.json() or []
+    seen: set[int] = set()
+    out: list[int] = []
+    for row in rows:
+        aid = row.get("advertId")
+        if aid is None:
+            continue
+        if aid not in seen:
+            seen.add(aid)
+            out.append(int(aid))
+    return out
 
 
 def _fetch_fullstats_batch(
@@ -175,7 +297,16 @@ def _fetch_fullstats_batch(
             params=params,
             timeout=60,
         )
-        resp.raise_for_status()
+        _raise_for_status_with_sentry(
+            resp,
+            endpoint="GET /adv/v3/fullstats",
+            extra={
+                "batch_index": idx + 1,
+                "batch_total": len(chunks),
+                "campaigns_in_batch": len(chunk),
+                "campaign_id_sample": chunk[:15],
+            },
+        )
         all_records.extend(resp.json() or [])
         logger.info(
             "Batch %d/%d: %d campaigns → %d records",
@@ -202,7 +333,7 @@ def _select_from_db(sql: str) -> list[dict]:
 # ─── DAG ───────────────────────────────────────────────────────────────────────
 
 with DAG(
-    dag_id="wb_adv_fullstats",
+    dag_id=DAG_ID,
     description="Парсинг /adv/v3/fullstats Wildberries → S3 (MinIO)",
     start_date=datetime(2026, 5, 1),
     schedule="0 3 * * *",
@@ -224,22 +355,27 @@ with DAG(
           legal_entity (str), api_key (str)
 
         Примечание: если ID кампаний хранятся в отдельной таблице,
-        можно добавить JOIN и убрать шаг _get_active_campaign_ids в fetch_and_save.
+        можно добавить JOIN и убрать вызов _get_active_campaign_ids в fetch_and_save.
         """
-        query = """
-            SELECT legal_entity, api_key
-            FROM api_keys_wb
-            WHERE (expiration_time AT TIME ZONE 'UTC') >= NOW()
-        """
-        records = _select_from_db(query)
-        logger.info("Loaded %d active API keys", len(records))
-        return records
+        with _sentry_task_scope("get_api_keys"):
+            query = """
+                SELECT legal_entity, api_key
+                FROM api_keys_wb
+                WHERE (expiration_time AT TIME ZONE 'UTC') >= NOW()
+            """
+            sentry_sdk.set_context(
+                "wb_adv_db",
+                {"postgres_conn_id": POSTGRES_CONN_ID, "query": query.strip()},
+            )
+            records = _select_from_db(query)
+            logger.info("Loaded %d active API keys", len(records))
+            return records
 
     @task
     def fetch_and_save(key_record: dict, **context) -> str:
         """
         Динамическая таска на каждый API-ключ:
-          1. Получает ID активных кампаний через WB API.
+          1. Получает ID кампаний через GET /adv/v1/upd за тот же период, что и fullstats.
           2. Загружает fullstats батчами по 50 кампаний.
           3. Сохраняет в S3:
                part-000001.json.gz — данные
@@ -249,58 +385,97 @@ with DAG(
         legal_entity: str = key_record["legal_entity"]
         api_key: str = key_record["api_key"]
 
-        # Определяем период: вчера → сегодня (можно скорректировать)
-        data_interval_start = context.get("data_interval_start") or datetime.utcnow()
-        date_str = data_interval_start.strftime("%Y-%m-%d")
-        begin_date = (data_interval_start - timedelta(days=1)).strftime("%Y-%m-%d")
-        end_date = date_str
-        run_id: str = context.get("run_id", f"manual__{date_str}")
+        with _sentry_task_scope("fetch_and_save", seller_id=legal_entity):
+            # Определяем период: вчера → сегодня (можно скорректировать)
+            data_interval_start = context.get("data_interval_start") or datetime.utcnow()
+            date_str = data_interval_start.strftime("%Y-%m-%d")
+            begin_date = (data_interval_start - timedelta(days=1)).strftime("%Y-%m-%d")
+            end_date = date_str
+            run_id: str = context.get("run_id", f"manual__{date_str}")
+            ti = context.get("ti")
+            map_index = context.get("map_index")
+            if map_index is None and ti is not None:
+                map_index = getattr(ti, "map_index", None)
 
-        logger.info("Processing seller_id=%s | period=%s → %s", legal_entity, begin_date, end_date)
+            sentry_sdk.set_context(
+                "wb_adv_run",
+                {
+                    "legal_entity": legal_entity,
+                    "date": date_str,
+                    "begin_date": begin_date,
+                    "end_date": end_date,
+                    "run_id": run_id,
+                    "map_index": map_index,
+                    "postgres_conn_id": POSTGRES_CONN_ID,
+                    "s3_bucket": S3_BUCKET,
+                    "s3_endpoint_url": S3_ENDPOINT_URL,
+                },
+            )
 
-        # 1. Получаем ID кампаний
-        campaign_ids = _get_active_campaign_ids(api_key)
-        if not campaign_ids:
-            logger.warning("seller_id=%s: no active campaigns, skipping", legal_entity)
-            return f"skipped:{legal_entity}"
+            logger.info("Processing seller_id=%s | period=%s → %s", legal_entity, begin_date, end_date)
 
-        logger.info("seller_id=%s: found %d campaign IDs", legal_entity, len(campaign_ids))
+            # 1. Получаем ID кампаний (история затрат /adv/v1/upd за период fullstats)
+            campaign_ids = _get_active_campaign_ids(api_key, begin_date, end_date)
+            if not campaign_ids:
+                logger.warning(
+                    "seller_id=%s: no campaigns in /adv/v1/upd for %s…%s, skipping",
+                    legal_entity,
+                    begin_date,
+                    end_date,
+                )
+                return f"skipped:{legal_entity}"
 
-        # 2. Загружаем статистику
-        records = _fetch_fullstats_batch(api_key, campaign_ids, begin_date, end_date)
-        logger.info("seller_id=%s: fetched %d stat records", legal_entity, len(records))
+            logger.info("seller_id=%s: found %d campaign IDs", legal_entity, len(campaign_ids))
 
-        # 3. Сохраняем в S3
-        s3 = _s3_client()
-        _ensure_bucket(s3)
+            # 2. Загружаем статистику
+            records = _fetch_fullstats_batch(api_key, campaign_ids, begin_date, end_date)
+            logger.info("seller_id=%s: fetched %d stat records", legal_entity, len(records))
 
-        prefix = _s3_prefix(legal_entity, date_str, run_id)
+            # 3. Сохраняем в S3
+            try:
+                s3 = _s3_client()
+                _ensure_bucket(s3)
 
-        _put_gzip_json(s3, f"{prefix}/part-000001.json.gz", records)
-        _put_json(
-            s3,
-            f"{prefix}/_metadata.json",
-            {
-                "marketplace": MARKETPLACE,
-                "entity": ENTITY,
-                "api_version": API_VERSION,
-                "schema_version": SCHEMA_VERSION,
-                "seller_id": legal_entity,
-                "date": date_str,
-                "begin_date": begin_date,
-                "end_date": end_date,
-                "run_id": run_id,
-                "campaign_count": len(campaign_ids),
-                "record_count": len(records),
-                "created_at": datetime.utcnow().isoformat() + "Z",
-            },
-        )
-        _put_success(s3, f"{prefix}/_SUCCESS")
+                prefix = _s3_prefix(legal_entity, date_str, run_id)
 
-        s3_path = f"s3://{S3_BUCKET}/{prefix}/"
-        logger.info("seller_id=%s: saved to %s", legal_entity, s3_path)
-        return s3_path
+                _put_gzip_json(s3, f"{prefix}/part-000001.json.gz", records)
+                _put_json(
+                    s3,
+                    f"{prefix}/_metadata.json",
+                    {
+                        "marketplace": MARKETPLACE,
+                        "entity": ENTITY,
+                        "api_version": API_VERSION,
+                        "schema_version": SCHEMA_VERSION,
+                        "seller_id": legal_entity,
+                        "date": date_str,
+                        "begin_date": begin_date,
+                        "end_date": end_date,
+                        "run_id": run_id,
+                        "campaign_count": len(campaign_ids),
+                        "record_count": len(records),
+                        "created_at": datetime.utcnow().isoformat() + "Z",
+                    },
+                )
+                _put_success(s3, f"{prefix}/_SUCCESS")
+            except ClientError as exc:
+                err = (exc.response or {}).get("Error") or {}
+                sentry_sdk.set_context(
+                    "s3_client",
+                    {
+                        "bucket": S3_BUCKET,
+                        "error_code": err.get("Code"),
+                        "error_message": err.get("Message"),
+                    },
+                )
+                raise
+
+            s3_path = f"s3://{S3_BUCKET}/{prefix}/"
+            logger.info("seller_id=%s: saved to %s", legal_entity, s3_path)
+            return s3_path
 
     # Динамически создаём таску на каждый API-ключ
     keys = get_api_keys()
     fetch_and_save.expand(key_record=keys)
+
+_init_sentry()
