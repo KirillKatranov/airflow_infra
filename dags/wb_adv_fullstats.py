@@ -15,8 +15,11 @@ DAG: wb_adv_fullstats
                   _metadata.json
                   _SUCCESS
 
-Для отправки ошибок в Sentry (sentry.io): задайте SENTRY_DSN или WB_SENTRY_DSN
+Для отправки ошибок в Sentry (sentry.io): задайте SENTRY_DSN
   (Project → Settings → Client Keys). Опционально: SENTRY_ENVIRONMENT, SENTRY_RELEASE.
+
+Таски обёрнуты в ``wb_sentry.sentry_capture_task_errors`` под ``@task``, чтобы
+исключения, «вырвавшиеся» из callable, гарантированно уходили в Sentry (flush + re-raise).
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from typing import Any
 import boto3
 import requests
 import sentry_sdk
+import wb_sentry
 from airflow.sdk import DAG, task
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 from botocore.client import Config
@@ -42,71 +46,30 @@ from sqlalchemy import text
 
 logger = logging.getLogger(__name__)
 
-_SENTRY_INITIALIZED = False
-
 DAG_ID = "wb_adv_fullstats"
 
 
-def _sentry_before_send(event: dict[str, Any], hint: dict[str, Any]) -> dict[str, Any] | None:
-    """Убираем чувствительные поля из события перед отправкой."""
-    request = event.get("request") or {}
-    if isinstance(request, dict):
-        headers = request.get("headers") or {}
-        if isinstance(headers, dict):
-            for name in list(headers.keys()):
-                if str(name).lower() == "authorization":
-                    headers[name] = "[Filtered]"
-    crumbs = (event.get("breadcrumbs") or {}).get("values") or []
-    for crumb in crumbs:
-        data = crumb.get("data") or {}
-        if isinstance(data, dict) and "headers" in data:
-            hdrs = data["headers"]
-            if isinstance(hdrs, dict):
-                for hk in list(hdrs.keys()):
-                    if str(hk).lower() == "authorization":
-                        hdrs[hk] = "[Filtered]"
-    return event
+def _sentry_is_active() -> bool:
+    """
+    True if Sentry SDK is initialized in the current process.
 
-
-def _init_sentry() -> None:
-    global _SENTRY_INITIALIZED
-    if _SENTRY_INITIALIZED:
-        return
-    dsn = os.getenv("WB_SENTRY_DSN") or os.getenv("SENTRY_DSN")
-    if not dsn:
-        return
-    integrations: list[Any] = []
+    We rely on Airflow's global Sentry integration (airflow.cfg [sentry]) and avoid
+    calling sentry_sdk.init() from the DAG to prevent double-init and duplicates.
+    """
     try:
-        from sentry_sdk.integrations.airflow import AirflowIntegration
-
-        integrations.append(AirflowIntegration())
+        active = sentry_sdk.Hub.current.client is not None
+        if active:
+            wb_sentry.install_before_send()
+        return active
     except Exception:
-        logger.debug("Sentry AirflowIntegration not loaded", exc_info=True)
-    try:
-        from sentry_sdk.integrations.requests import RequestsIntegration
-
-        integrations.append(RequestsIntegration())
-    except Exception:
-        logger.debug("Sentry RequestsIntegration not loaded", exc_info=True)
-
-    sentry_sdk.init(
-        dsn=dsn,
-        integrations=integrations,
-        environment=os.getenv("SENTRY_ENVIRONMENT") or os.getenv("AIRFLOW_ENV", "development"),
-        release=os.getenv("SENTRY_RELEASE"),
-        send_default_pii=False,
-        before_send=_sentry_before_send,
-    )
-    _SENTRY_INITIALIZED = True
-    logger.info("Sentry initialized for %s", DAG_ID)
+        return False
 
 
 
 @contextmanager
 def _sentry_task_scope(task_id: str, **tags: str):
     """Изоляция тегов/контекста между параллельными mapped-тасками."""
-    _init_sentry()
-    if not (os.getenv("WB_SENTRY_DSN") or os.getenv("SENTRY_DSN")):
+    if not _sentry_is_active():
         yield
         return
     with sentry_sdk.isolation_scope() as scope:
@@ -347,6 +310,7 @@ with DAG(
 ) as dag:
 
     @task
+    @wb_sentry.sentry_capture_task_errors
     def get_api_keys() -> list[dict]:
         """
         Возвращает список активных API-ключей из БД.
@@ -372,6 +336,7 @@ with DAG(
             return records
 
     @task
+    @wb_sentry.sentry_capture_task_errors
     def fetch_and_save(key_record: dict, **context) -> str:
         """
         Динамическая таска на каждый API-ключ:
@@ -478,4 +443,3 @@ with DAG(
     keys = get_api_keys()
     fetch_and_save.expand(key_record=keys)
 
-_init_sentry()

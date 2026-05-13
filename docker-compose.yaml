@@ -22,6 +22,7 @@ x-airflow-common: &airflow-common
     WB_S3_ACCESS_KEY: "minioadmin"
     WB_S3_SECRET_KEY: "minioadmin123"
     WB_S3_BUCKET: "raw"
+    SENTRY_ENVIRONMENT: "local"
     # Allows installing extra python deps without rebuilding image:
     _PIP_ADDITIONAL_REQUIREMENTS: >-
       boto3
@@ -30,15 +31,16 @@ x-airflow-common: &airflow-common
       sqlalchemy
       psycopg2-binary
       apache-airflow-providers-postgres
-      sentry-sdk>=2.0.0
-    # Платный Sentry (sentry.io): Project → Settings → Client Keys (DSN).
-    # В корне репозитория создайте файл .env и задайте хотя бы одно из значений (не коммитьте DSN).
+      apache-airflow[sentry]==3.2.1
+    # If you also set it on the host, this keeps env and airflow.cfg consistent.
+    # Sentry will still work with airflow.cfg sentry_dsn even if this is empty.
     SENTRY_DSN: ${SENTRY_DSN:-}
-    WB_SENTRY_DSN: ${WB_SENTRY_DSN:-}
-    SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-}
-    SENTRY_RELEASE: ${SENTRY_RELEASE:-}
+    # Overrides [sentry] traces_sample_rate in mounted airflow.cfg (0.0–1.0).
+    AIRFLOW__SENTRY__TRACES_SAMPLE_RATE: "${AIRFLOW__SENTRY__TRACES_SAMPLE_RATE:-1.0}"
+
 
   volumes:
+    - ./airflow.cfg:/opt/airflow/airflow.cfg
     - ./dags:/opt/airflow/dags
     - ./logs:/opt/airflow/logs
     - ./plugins:/opt/airflow/plugins
