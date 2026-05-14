@@ -24,8 +24,14 @@
   как у вас принято в проекте;
 - убедитесь, что воркеры перезапущены (чтобы подхватили конфиг).
 """
-
 from __future__ import annotations
+from pathlib import Path
+import sys
+
+
+BASE_DIR = Path(__file__).resolve().parent
+sys.path.append(str(BASE_DIR / 'plugins'))
+
 
 import logging
 import os
@@ -36,7 +42,6 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import sentry_sdk
-import wb_sentry
 from airflow.sdk import DAG, task
 from botocore.exceptions import ClientError
 
@@ -44,22 +49,6 @@ logger = logging.getLogger(__name__)
 
 DAG_ID = "wb_adv_fullstats_learn"
 
-
-def _sentry_is_active() -> bool:
-    """
-    True if Sentry SDK is initialized in the current process.
-
-    Мы рассчитываем на глобальную интеграцию Airflow (airflow.cfg → [sentry]) и не
-    вызываем sentry_sdk.init() из DAG, чтобы не получить “double init” и дубликаты.
-    """
-    try:
-        active = sentry_sdk.Hub.current.client is not None
-        if active:
-            # Ensure scrubber is attached programmatically (do not rely on airflow.cfg before_send).
-            wb_sentry.install_before_send()
-        return active
-    except Exception:
-        return False
 
 
 @contextmanager
@@ -73,9 +62,6 @@ def _sentry_task_scope(task_id: str, **tags: str):
 
     `isolation_scope()` создаёт временный scope только на время блока `with`.
     """
-    if not _sentry_is_active():
-        yield
-        return
     with sentry_sdk.isolation_scope() as scope:
         scope.set_tag("airflow_dag", DAG_ID)
         scope.set_tag("airflow_task", task_id)
@@ -86,19 +72,6 @@ def _sentry_task_scope(task_id: str, **tags: str):
 
 
 def _capture_message(message: str, *, level: str = "info", **tags: str) -> None:
-    """
-    Безопасная отправка сообщения в Sentry.
-
-    `capture_message()` создаёт Event в Sentry. Внутри Airflow это удобно для:
-    - ручных “маркерных” событий (например, “данные пустые, но это не ошибка”);
-    - предупреждений (level="warning");
-    - диагностических сигналов.
-
-    Если Sentry не активен — мы просто пишем в лог и продолжаем.
-    """
-    if not _sentry_is_active():
-        logger.warning("Sentry inactive: would send message=%r level=%s tags=%s", message, level, tags)
-        return
     with sentry_sdk.isolation_scope() as scope:
         scope.set_tag("airflow_dag", DAG_ID)
         for k, v in tags.items():
@@ -319,3 +292,5 @@ with DAG(
 
     env >> msg >> crumbs >> http_err >> s3_err >> perf >> crash
 
+if __name__ == "__main__":
+    dag.test()

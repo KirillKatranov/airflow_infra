@@ -24,6 +24,7 @@ DAG: wb_adv_fullstats
 
 from __future__ import annotations
 
+import functools
 import gzip
 import json
 import logging
@@ -32,7 +33,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from io import BytesIO
-from typing import Any
+from typing import Any, Callable
 
 import boto3
 import requests
@@ -44,10 +45,69 @@ from botocore.client import Config
 from botocore.exceptions import ClientError
 from sqlalchemy import text
 
+
+
 logger = logging.getLogger(__name__)
 
 DAG_ID = "wb_adv_fullstats"
 
+def _get_airflow_task_context() -> dict[str, Any] | None:
+    get_ctx: Any = None
+    try:
+        from airflow.sdk import get_current_context as get_ctx  # type: ignore[attr-defined]
+    except ImportError:
+        try:
+            from airflow.operators.python import get_current_context as get_ctx  # type: ignore[no-redef]
+        except ImportError:
+            return None
+    try:
+        return get_ctx()
+    except Exception:
+        return None
+
+def _apply_airflow_scope_tags(*, task_name_fallback: str) -> None:
+    """Merge Airflow identifiers into the current Sentry scope (keeps breadcrumbs/context)."""
+    ctx = _get_airflow_task_context()
+    if not ctx:
+        sentry_sdk.set_tag("airflow_task_fn", task_name_fallback)
+        return
+    dag_run = ctx.get("dag_run")
+    ti = ctx.get("ti")
+    dag = ctx.get("dag")
+    dag_id = getattr(dag_run, "dag_id", None)
+    if dag_id is None and dag is not None:
+        dag_id = getattr(dag, "dag_id", None)
+    if isinstance(dag_id, str):
+        sentry_sdk.set_tag("airflow_dag", dag_id)
+    task_id = getattr(ti, "task_id", None)
+    if isinstance(task_id, str):
+        sentry_sdk.set_tag("airflow_task", task_id)
+    else:
+        sentry_sdk.set_tag("airflow_task_fn", task_name_fallback)
+    run_id = getattr(dag_run, "run_id", None)
+    if isinstance(run_id, str):
+        sentry_sdk.set_tag("airflow_run_id", run_id)
+    map_index = ctx.get("map_index")
+    if map_index is None and ti is not None:
+        map_index = getattr(ti, "map_index", None)
+    if map_index is not None:
+        sentry_sdk.set_tag("airflow_map_index", str(map_index))
+
+def sentry_capture_task_errors(func: Callable) -> Callable:
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        except Exception:
+            _apply_airflow_scope_tags(task_name_fallback=func.__name__)
+            sentry_sdk.capture_exception()
+            try:
+                sentry_sdk.flush(timeout=10.0)
+            except Exception:
+                logger.debug("sentry flush failed", exc_info=True)
+            raise
+
+    return wrapper
 
 def _sentry_is_active() -> bool:
     """
@@ -310,7 +370,7 @@ with DAG(
 ) as dag:
 
     @task
-    @wb_sentry.sentry_capture_task_errors
+    @sentry_capture_task_errors
     def get_api_keys() -> list[dict]:
         """
         Возвращает список активных API-ключей из БД.
@@ -336,7 +396,7 @@ with DAG(
             return records
 
     @task
-    @wb_sentry.sentry_capture_task_errors
+    @sentry_capture_task_errors
     def fetch_and_save(key_record: dict, **context) -> str:
         """
         Динамическая таска на каждый API-ключ:
