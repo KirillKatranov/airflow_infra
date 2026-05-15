@@ -1,0 +1,29 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Airflow: debug current DAG file",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${file}",
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "justMyCode": false,
+      "env": {
+        "AIRFLOW_HOME": "${workspaceFolder}"
+      }
+    },
+    {
+      "name": "Airflow: debug sentry_message_smoke",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/dags/sentry_message_smoke.py",
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "justMyCode": false,
+      "env": {
+        "AIRFLOW_HOME": "${workspaceFolder}"
+      }
+    }
+  ]
+}

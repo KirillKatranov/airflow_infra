@@ -6,6 +6,7 @@ Sentry инициализирует сам Airflow (`airflow.cfg` → `[sentry]`
 """
 from __future__ import annotations
 
+from functools import wraps
 import logging
 from datetime import datetime
 
@@ -21,8 +22,19 @@ def _sentry_ready() -> bool:
     try:
         return sentry_sdk.Hub.current.client is not None
     except Exception:
+        # Здесь логгируем ошибку
         return False
 
+def sentry_catcher(func):
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        except Exception as e:
+            print("Ошибка из декоратора")
+            sentry_sdk.capture_exception(e)
+            raise
+    return wrapper
 
 with DAG(
     dag_id=DAG_ID,
@@ -31,9 +43,10 @@ with DAG(
     catchup=False,
     tags=["sentry", "smoke"],
     default_args={"retries": 0},
-):
+) as dag:
 
     @task(task_id="send_test_message")
+    @sentry_catcher
     def send_test_message() -> str:
         if not _sentry_ready():
             logger.warning(
@@ -45,6 +58,7 @@ with DAG(
             "Smoke test: тестовое сообщение из Airflow",
             level="info",
         )
+        # 1 / 0
         # try:
         #     sentry_sdk.flush(timeout=5.0)
         # except Exception:
@@ -52,3 +66,8 @@ with DAG(
         return "sent"
 
     send_test_message()
+
+
+if __name__ == "__main__":
+    # Запуск из VS Code (F5 / «Python: Debug Python File») — выполняет DAG в текущем процессе.
+    dag.test()
