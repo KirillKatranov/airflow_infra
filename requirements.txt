@@ -1,0 +1,8 @@
+boto3
+requests
+pandas
+sqlalchemy
+psycopg2-binary
+apache-airflow-providers-postgres
+apache-airflow[sentry]
+dbt-postgres

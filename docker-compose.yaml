@@ -1,44 +1,25 @@
-name: airflow321
+name: airflow_etl
 
 x-airflow-common: &airflow-common
-  image: apache/airflow:3.2.1
+  build:
+    context: .
+    dockerfile: Dockerfile
   environment: &airflow-common-env
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
-    # In Airflow 3.x the default auth manager is SimpleAuthManager.
-    # We explicitly use FAB auth manager so `airflow users create` works and UI login is enabled.
     AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
-    # Airflow 3 LocalExecutor talks to the Execution API. Inside Docker, `localhost`
-    # would point to the scheduler container itself, so we set the API server explicitly.
     AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-webserver:8080/execution/
-    # Execution API auth uses JWT; all components must share the same secret or you'll get
-    # "InvalidSignatureError: Signature verification failed" and 403 on /execution/*.
-    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW__API_AUTH__JWT_SECRET:-dev-jwt-secret-change-me}
-    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW__API_AUTH__JWT_SECRET}
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: ${AIRFLOW__DATABASE__SQL_ALCHEMY_CONN}
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
-    AIRFLOW__CORE__LOAD_EXAMPLES: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
     AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.basic_auth"
-    # S3 / MinIO credentials (used by the WB parser DAG)
-    WB_S3_ENDPOINT_URL: "http://minio:9000"
-    WB_S3_ACCESS_KEY: "minioadmin"
-    WB_S3_SECRET_KEY: "minioadmin123"
-    WB_S3_BUCKET: "raw"
-    SENTRY_ENVIRONMENT: "local"
-    # Allows installing extra python deps without rebuilding image:
-    _PIP_ADDITIONAL_REQUIREMENTS: >-
-      boto3
-      requests
-      pandas
-      sqlalchemy
-      psycopg2-binary
-      apache-airflow-providers-postgres
-      apache-airflow[sentry]==3.2.1
-    # If you also set it on the host, this keeps env and airflow.cfg consistent.
-    # Sentry will still work with airflow.cfg sentry_dsn even if this is empty.
+    WB_S3_ENDPOINT_URL: ${S3_ENDPOINT_URL}
+    WB_S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+    WB_S3_SECRET_KEY: ${S3_SECRET_KEY}
+    WB_S3_BUCKET: ${WB_S3_BUCKET}
+    SENTRY_ENVIRONMENT: "production"
     SENTRY_DSN: ${SENTRY_DSN:-}
-    # Overrides [sentry] traces_sample_rate in mounted airflow.cfg (0.0–1.0).
-    AIRFLOW__SENTRY__TRACES_SAMPLE_RATE: "${AIRFLOW__SENTRY__TRACES_SAMPLE_RATE:-1.0}"
-
-
+    AIRFLOW__SENTRY__TRACES_SAMPLE_RATE: "${AIRFLOW__SENTRY__TRACES_SAMPLE_RATE}"
   volumes:
     - ./airflow.cfg:/opt/airflow/airflow.cfg
     - ./dags:/opt/airflow/dags
@@ -48,16 +29,17 @@ x-airflow-common: &airflow-common
   depends_on:
     postgres:
       condition: service_healthy
+  networks:
+    - airflow_etl_net
 
 services:
   minio:
     image: minio/minio:latest
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "9002:9001"
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin123
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
     command: server /data --console-address ":9001"
     volumes:
       - minio-data:/data
@@ -67,36 +49,45 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
+    networks:
+      - airflow_etl_net
 
   minio-init:
     image: minio/mc:latest
     depends_on:
       minio:
         condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
     entrypoint: >
       /bin/sh -c "
-        mc alias set local http://minio:9000 minioadmin minioadmin123 &&
+        mc alias set local http://minio:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD} &&
         mc mb --ignore-existing local/raw &&
         echo 'Bucket raw created'
       "
     restart: "no"
+    networks:
+      - airflow_etl_net
 
   postgres:
     image: postgres:16
     environment:
-      POSTGRES_USER: airflow
-      POSTGRES_PASSWORD: airflow
-      POSTGRES_DB: airflow
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
     ports:
       - "5332:5432"
     volumes:
       - postgres-db-volume:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 5s
       retries: 10
       timeout: 5s
     restart: unless-stopped
+    networks:
+      - airflow_etl_net
 
   airflow-init:
     <<: *airflow-common
@@ -107,8 +98,8 @@ services:
         set -euo pipefail
         airflow db migrate
         airflow users create \
-          --username "${_AIRFLOW_WWW_USER_USERNAME:-airflow}" \
-          --password "${_AIRFLOW_WWW_USER_PASSWORD:-airflow}" \
+          --username "${_AIRFLOW_WWW_USER_USERNAME}" \
+          --password "${_AIRFLOW_WWW_USER_PASSWORD}" \
           --firstname Airflow \
           --lastname Admin \
           --role Admin \
@@ -119,7 +110,7 @@ services:
     <<: *airflow-common
     command: api-server
     ports:
-      - "8080:8080"
+      - "8082:8080"
     restart: unless-stopped
     depends_on:
       airflow-init:
@@ -153,3 +144,6 @@ volumes:
   postgres-db-volume:
   minio-data:
 
+networks:
+  airflow_etl_net:
+    name: airflow_etl_net
