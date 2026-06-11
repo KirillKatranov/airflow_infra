@@ -5,11 +5,13 @@ x-airflow-common: &airflow-common
     context: .
     dockerfile: Dockerfile
   environment: &airflow-common-env
-    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__EXECUTOR: CeleryExecutor
     AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
     AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-webserver:8080/execution/
     AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW__API_AUTH__JWT_SECRET}
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: ${AIRFLOW__DATABASE__SQL_ALCHEMY_CONN}
+    AIRFLOW__CELERY__BROKER_URL: redis://:@redis:6379/0
+    AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres/${POSTGRES_DB}
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
     AIRFLOW__CORE__LOAD_EXAMPLES: "false"
     AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.basic_auth"
@@ -17,6 +19,10 @@ x-airflow-common: &airflow-common
     WB_S3_ACCESS_KEY: ${S3_ACCESS_KEY}
     WB_S3_SECRET_KEY: ${S3_SECRET_KEY}
     WB_S3_BUCKET: ${WB_S3_BUCKET}
+    S3_ENDPOINT_URL: ${S3_ENDPOINT_URL}
+    S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+    S3_SECRET_KEY: ${S3_SECRET_KEY}
+    S3_BUCKET: ${WB_S3_BUCKET}
     SENTRY_ENVIRONMENT: "production"
     SENTRY_DSN: ${SENTRY_DSN:-}
     AIRFLOW__SENTRY__TRACES_SAMPLE_RATE: "${AIRFLOW__SENTRY__TRACES_SAMPLE_RATE}"
@@ -67,6 +73,20 @@ services:
         echo 'Bucket raw created'
       "
     restart: "no"
+    networks:
+      - airflow_etl_net
+
+  redis:
+    image: redis:7.2-bookworm
+    expose:
+      - 6379
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 30s
+      retries: 50
+      start_period: 30s
+    restart: unless-stopped
     networks:
       - airflow_etl_net
 
@@ -137,6 +157,27 @@ services:
     command: dag-processor
     restart: unless-stopped
     depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-worker:
+    <<: *airflow-common
+    command: celery worker
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - 'celery --app airflow.providers.celery.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}" || celery --app airflow.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}"'
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    environment:
+      <<: *airflow-common-env
+      DUMB_INIT_SETSID: "0"
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
       airflow-init:
         condition: service_completed_successfully
 
